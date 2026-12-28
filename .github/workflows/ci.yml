@@ -63,20 +63,28 @@ jobs:
           mode: classify
           pr: ${{ github.event.pull_request.number }}
 
-  # TODO: replace this with the project's real jobs (test, build, lint,
-  # ...), each carrying `needs: classify` and
-  # `if: needs.classify.outputs.docs_only != 'true'`, checking out
-  # `refs/pull/<number>/merge` as `classify` does, and naming no
-  # `secrets.*`. Add each job's name to the `lanes` job's `needs:` and
-  # `results:` below, and delete this placeholder once a real job exists.
-  placeholder:
+  # No install step: the engine and its suite have no dependencies, so what
+  # runs inside a consumer's workflow is exactly what a reader reads here.
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    permissions: {}
+    permissions:
+      contents: read
     steps:
-      - run: echo "no real jobs yet -- see the TODO in this file"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - run: node --test *.test.js
 
   # Publishes the verdict as the App's `lanes` status. The ruleset requires
   # that status, never this job's own check-run, which under
@@ -85,7 +93,7 @@ jobs:
     name: Publish the lanes status
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [init, classify, placeholder]
+    needs: [init, classify, test]
     if: ${{ !cancelled() }}
     environment: lanes
     permissions:
@@ -102,6 +110,6 @@ jobs:
           pr: ${{ github.event.pull_request.number }}
           classify-result: ${{ needs.classify.result }}
           base-sha: ${{ needs.classify.outputs.base_sha }}
-          results: placeholder=${{ needs.placeholder.result }}
+          results: test=${{ needs.test.result }}
           app-id: ${{ secrets.LANES_APP_ID }}
           app-private-key: ${{ secrets.LANES_APP_PRIVATE_KEY }}
