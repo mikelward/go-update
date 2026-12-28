@@ -1,14 +1,15 @@
 ---
 trigger: always_on
 alwaysApply: true
-last_modified: 2026-12-22
+last_modified: 2026-12-28
 ---
 
 # go-update
 
-TODO: one paragraph -- what it does, what it is built with, and what a
-reader has to know before changing anything. Name the normative documents
-(`SPEC.md`, `TODO.md`, `README.md`) if there are any.
+The scheduled Go dependency batch: the update engine, the validator and the reusable
+workflow. **Consumers track `@main`**, so a merge reaches every consumer's next run.
+npm-update, gradle-update and rust-update share the design: say when a fix has a twin
+there.
 
 ## Fleet conventions
 
@@ -131,7 +132,16 @@ Shared by every mikelward repo and the user-level agent config; canonical in mik
 
 ## Project
 
-- **Checks**. TODO: the commands to run before every commit.
-  `.github/workflows/ci.yml` ships with a placeholder job standing in for
-  this project's real ones: replacing it and describing it here are the
-  same task.
+- **Trust split**. Go's module commands compile and run no dependency code, so both jobs
+  may run them. Whatever does (the consumer's checks) comes after the fingerprint, without
+  write credentials.
+- **Publish job**. It alone holds the credential, and runs this repo's code at the
+  workflow's own revision. It re-derives everything it can instead of believing the
+  update job.
+- **One rulebook**. The engine and the validator share `moveFailures`: a rule goes there,
+  not in one of them.
+- **Nothing silently skipped**. Whatever is held back is named in the pull request.
+- **Dependencies**. None, and no build step.
+- **Tests**. `node --test *.test.js`, with Go on the path. The engine's tests run real Go
+  against a module proxy on disk; only the checksum log is faked.
+- **Prefixes**. `build:` is this repo's own CI; bare means a consumer could notice.

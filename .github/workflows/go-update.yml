@@ -1,0 +1,1348 @@
+name: Go dependency update
+
+# One batched Go dependency PR per run, as a REUSABLE workflow: the Go
+# sibling of npm-update, gradle-update and rust-update, consumed with:
+#
+#   uses: mikelward/go-update/.github/workflows/go-update.yml@main
+#
+# from a small caller workflow that owns the cron. See README.md for the
+# caller shape and the permissions it must grant.
+#
+# update-module.mjs moves go.mod's requirements to their newest eligible
+# stable releases and has `go mod tidy` rewrite go.mod and go.sum to match.
+# It never takes a new major version, and holds back anything that would move
+# the module's own `go` line.
+#
+# The trust split is inherited from npm-update wholesale: resolving versions
+# runs Go's module commands, which download and read dependencies but compile
+# and run none of them. The consumer's checks do run dependency code. So the
+# update job holds no write token, go.mod and go.sum are fingerprinted before
+# the checks run, and the publish job, a fresh runner that never executes
+# what the batch installed, is where the diff is validated and pushed.
+
+on:
+  workflow_call:
+    inputs:
+      module-dir:
+        description: The directory holding go.mod and go.sum.
+        type: string
+        default: .
+      cooldown-days:
+        description: >-
+          Minimum age in days of a release before this job will take it, so a
+          compromised one has time to be found before an unattended job picks
+          it up. Dated by when Go's checksum database first saw the release,
+          not by its commit date, which its author can set to anything.
+        type: number
+        default: 5
+      checks:
+        description: >-
+          Commands that validate the batch, one per line. They run in the
+          update job, after go.mod and go.sum are rewritten and
+          fingerprinted, in the module's directory.
+        type: string
+        default: |
+          go vet ./...
+          go test ./...
+      commit-prefix:
+        description: >-
+          Subject prefix for the batch commit and PR title, or empty for a
+          bare subject. Consumers whose commit conventions prefix
+          non-behavior changes set it here.
+        type: string
+        default: ''
+      ci-workflow:
+        description: >-
+          Workflow file to dispatch against the pushed branch, with a `pr`
+          input naming the pull request. A pull request this job opens
+          under GITHUB_TOKEN's identity DOES trigger a consumer's own
+          `on: pull_request` workflows, same as any other — but GitHub gates
+          that run pending manual approval, since GITHUB_TOKEN's identity
+          (`github-actions[bot]`) is not a repository collaborator; nothing
+          runs until someone clicks approve. Dispatch sidesteps the gate
+          (see docs/GITHUB_APP.md for the version-controlled
+          fix: a real user or a GitHub App installation, either of which IS
+          a collaborator). It must carry
+          `workflow_dispatch` on the default branch. Empty disables the
+          dispatch.
+        type: string
+        default: ''
+      environment:
+        description: >-
+          The deployment environment the publish job runs in, and so the
+          environment whose secrets it can read. The batch credential —
+          GO_UPDATE_PAT, or GO_UPDATE_APP_ID plus
+          GO_UPDATE_APP_PRIVATE_KEY — belongs there, not among the
+          repository's secrets: a repository secret passed to this workflow
+          reaches the runner of EVERY job in it, the update job included,
+          where dependency code runs with sudo, while an
+          environment secret reaches only the job that declares the
+          environment, and the update job never does. Pair it with
+          `secrets: inherit` on the caller; see docs/GITHUB_APP.md.
+        type: string
+        default: go-update
+
+# Explicitly empty, not omitted: the CALLER grants the real permissions
+# (contents: write, pull-requests: write, actions: write) and every job below
+# declares its own downscoped block, so this line grants nothing itself — it
+# exists so a future job that forgets its own block gets no ambient token
+# instead of silently inheriting whatever the caller happened to grant.
+permissions: {}
+
+jobs:
+  # Rewrites go.mod and go.sum and runs the checks. Those run third-party
+  # code here, so this job holds no write token and cannot push anything.
+  update:
+    runs-on: ubuntu-latest
+    # The checks compile and run unreviewed dependency code; without a
+    # bound, a hung build holds the runner for the 6-hour job default.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.changed.outputs.changed }}
+      base: ${{ steps.base.outputs.sha }}
+      module_sha: ${{ steps.changed.outputs.module_sha }}
+      checks_sha: ${{ steps.checks.outputs.checks_sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          # Always the default branch, never the dispatch ref: a manual run
+          # from a feature branch must not base the dependency branch on it.
+          # (If the expression is ever empty, checkout falls back to the
+          # default branch anyway, so the failure mode is benign.)
+          ref: ${{ github.event.repository.default_branch }}
+          # The checks execute unreviewed code; the token is read-only, and
+          # dropping it from .git/config keeps one less credential in reach
+          # anyway.
+          persist-credentials: false
+
+      # Pinned and handed to the publish job, so a commit landing on the
+      # default branch while the checks run cannot be silently reverted by
+      # publishing a batch resolved against the older base.
+      - name: Record the base commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The engine, from this repository at the exact revision of the
+      # workflow that is running — `job.workflow_sha` — never a moving ref.
+      # That is the commit the caller's `uses:` resolved, whichever ref it
+      # named, so a consumer piloting a branch runs THAT branch's engine
+      # rather than main's, and the publish job pins the validator to the
+      # same revision below without this job having to report which one it
+      # used. It used to: the sha traveled as a job output, and a job output
+      # is something this untrusted job writes — a forged one would have
+      # pointed publish, with the write credential in its env, at any commit
+      # reachable from this repository, a fork's pull request head included.
+      # The `job` context on purpose: inside a called workflow the `github`
+      # context is the caller's, so `github.workflow_sha` would name the
+      # consumer's commit, which this repository does not hold.
+      - name: Fetch the update engine
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          repository: mikelward/go-update
+          ref: ${{ job.workflow_sha }}
+          path: .go-update
+          persist-credentials: false
+
+      # Refused before setup-go reads the path. Later steps compare it as a
+      # string (the tree check's allowlist, the adoption diff), so it has to
+      # arrive in canonical form; it travels as an environment variable in
+      # every shell step, because it is data and never script text.
+      - name: Check the module directory
+        env:
+          MODULE_DIR: ${{ inputs.module-dir }}
+        run: |
+          set -euo pipefail
+          canon=$(realpath -m --relative-to="$PWD" -- "$MODULE_DIR")
+          if [ "$canon" != "$MODULE_DIR" ]; then
+            echo "::error::module-dir '$MODULE_DIR' is not in canonical repo-relative form; use '$canon'."
+            exit 1
+          fi
+          # Directories this run deletes, and anywhere outside the repository.
+          case "$MODULE_DIR" in
+            ..|../*|.go-update|.go-update/*|.dependency-update|.dependency-update/*)
+              echo "::error::module-dir '$MODULE_DIR' collides with a directory this workflow uses, or leaves the repository."
+              exit 1;;
+          esac
+          for f in go.mod go.sum; do
+            if ! git ls-files --error-unmatch -- ":(literal)$MODULE_DIR/$f" >/dev/null 2>&1; then
+              echo "::error::'$MODULE_DIR' has no tracked $f."
+              exit 1
+            fi
+          done
+          # The run writes these at the workspace root, and the tree check
+          # deliberately allows them, so a tracked file by one of these names
+          # would be overwritten unseen.
+          tracked=$(git ls-files -- report.md checks.md deps-stat.txt body.md handoff-go.mod handoff-go.sum .go-update .dependency-update)
+          if [ -n "$tracked" ]; then
+            echo "::error::this workflow writes scratch files at the workspace root that this repository tracks:"
+            echo "$tracked"
+            echo '::error::rename or move those files to run the update.'
+            exit 1
+          fi
+
+      - name: Set up the module's own Go version
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          # A cache written here could carry what dependency code left behind
+          # into a later run.
+          cache: false
+
+      # Go's module commands plus the checksum database over HTTPS. No
+      # dependency code executes here; that starts with the checks below,
+      # after the fingerprint.
+      - name: Resolve updates
+        env:
+          MODULE_DIR: ${{ inputs.module-dir }}
+          # Typed as a number so it cannot carry shell syntax, but env is the
+          # discipline every input here travels by.
+          COOLDOWN_DAYS: ${{ inputs.cooldown-days }}
+        run: |
+          set -euo pipefail
+          node .go-update/update-module.mjs \
+            --module-dir "$MODULE_DIR" \
+            --cooldown-days "$COOLDOWN_DAYS" \
+            --markdown report.md
+          # The engine has done its work; removing it keeps the tree check
+          # below simple and honest.
+          rm -rf .go-update
+
+      - name: Stop early if nothing moved
+        id: changed
+        env:
+          MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
+          # The paths are data everywhere, including as a git
+          # pathspec: without this, a filename carrying pathspec syntax
+          # (`*`, `?`) would glob instead of naming the one file.
+          GIT_LITERAL_PATHSPECS: '1'
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- "$MOD_FILE" "$SUM_FILE"; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'No dependency updates available this run.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            git diff --stat -- "$MOD_FILE" "$SUM_FILE" > deps-stat.txt
+            # Fingerprint now, before any dependency code runs. A step
+            # OUTPUT rather than a file: the runner captures it when this
+            # step ends, and nothing that runs afterwards can reach back
+            # and change it.
+            echo "module_sha=$(sha256sum -- "$MOD_FILE" "$SUM_FILE" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            git diff -- "$MOD_FILE" "$SUM_FILE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # A PR opened by GITHUB_TOKEN triggers no `on: pull_request` workflows
+      # (GitHub's loop-prevention rule), so the consumer's CI will NOT run
+      # on the update PR by itself: the checks happen HERE or not at all.
+      # Every check runs even after one fails, so the PR body reports the
+      # whole picture. Tests run code from the versions this run just picked:
+      # this is the untrusted window.
+      - name: Run the checks
+        if: steps.changed.outputs.changed == 'true'
+        id: checks
+        env:
+          CHECKS: ${{ inputs.checks }}
+          MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
+        run: |
+          set +e
+          # The checks run where go.mod lives, so a module under a
+          # subdirectory gets `go test` in the right place; the loop's
+          # own bookkeeping stays at the workspace root.
+          checkdir=$(dirname -- "$MOD_FILE")
+          failed=0
+          : > checks.md
+          while IFS= read -r cmd; do
+            [ -z "$cmd" ] && continue
+            echo "::group::$cmd"
+            # A subshell, so a check that changes shell state — `cd cmd
+            # && go test`, an export — cannot move where the loop writes
+            # checks.md or where the next check runs. The runner command
+            # files are pointed at /dev/null inside it: they are the channel
+            # a planted process would use to forge THIS step's own outputs
+            # (a fingerprint written into $GITHUB_OUTPUT from inside a
+            # check). Code running as this user can still hunt the real
+            # files down on disk — same-machine isolation is not claimed,
+            # and the design already reads check results as evidence, not
+            # proof — but the casual channel costs one line to close.
+            # Stdin redirected too: the loop's own herestring IS the
+            # subshell's inherited stdin, so a check that reads stdin
+            # (as anything piping through cat does)
+            # would otherwise DRAIN the remaining commands — the loop ends
+            # early and every unrun check silently never reports, a false
+            # pass shaped exactly like the ones this file exists to refuse.
+            ( export GITHUB_OUTPUT=/dev/null GITHUB_ENV=/dev/null \
+                GITHUB_PATH=/dev/null GITHUB_STEP_SUMMARY=/dev/null \
+                GITHUB_STATE=/dev/null
+              cd -- "$checkdir" && eval "$cmd" ) < /dev/null
+            rc=$?
+            echo '::endgroup::'
+            if [ $rc -eq 0 ]; then
+              echo "- ✅ \`$cmd\`" >> checks.md
+            else
+              echo "- ❌ \`$cmd\` (exit $rc)" >> checks.md
+              failed=1
+            fi
+          done <<< "$CHECKS"
+          # FAIL CLOSED from here: the writes below are the authoritative
+          # record, and a record that cannot be written (a check made the
+          # file read-only, say) must go red rather than let a forged or
+          # missing verdict decide the title and the arming.
+          set -e
+          cat checks.md >> "$GITHUB_STEP_SUMMARY"
+          # checks.md just got its real, final content — fingerprint it now,
+          # the same way module_sha was captured before any dependency
+          # code ran. The checks above ran dependency code in
+          # THIS job; a background process it started could still be
+          # alive and rewrite the file on disk before upload-artifact reads
+          # it. A step OUTPUT is out of that process's reach (it lives in
+          # the runner's control plane, not the filesystem), and publish —
+          # a fresh runner that executes no dependency code — verifies the
+          # downloaded copy against it.
+          echo "checks_sha=$(sha256sum checks.md | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          # No pass/fail boolean written as this step's own output — publish
+          # derives that itself, from checks.md's own (fingerprint-verified)
+          # content, rather than trusting a second, independently-forgeable
+          # value from this same untrusted step. The sibling npm-update
+          # closed this exact gap first; see its AGENTS.md "Trust model".
+          # Dependency code ran above and $GITHUB_PATH /
+          # $GITHUB_ENV apply to LATER steps, so a planted binary could
+          # otherwise shadow `git` and `sha256sum` for the verification
+          # below. Emptying them means the runner applies nothing.
+          : > "$GITHUB_PATH"
+          : > "$GITHUB_ENV"
+
+      # The checks above and the artifact below have to describe the SAME
+      # tree. Anything outside go.mod and go.sum is a stop, not something to
+      # strip silently: a dependency that rewrites your source during a
+      # build is a decision for a human.
+      - name: Verify only go.mod and go.sum changed
+        if: steps.changed.outputs.changed == 'true'
+        env:
+          MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
+          MODULE_SHA: ${{ steps.changed.outputs.module_sha }}
+        run: |
+          shopt -s lastpipe
+          set -euo pipefail
+          # `git status`, not `git diff`: diff only sees tracked changes, so
+          # an untracked file dropped into the tree by a test would
+          # sail past it. The allowed extras are files this job writes
+          # itself. Compared as literal strings, because the paths are data.
+          # `-z` so git emits paths raw: its C-quoting of spaces and
+          # non-ASCII would otherwise never equal them.
+          # A PIPE, not a scratch file: no name on disk for anything
+          # watching $RUNNER_TEMP (a daemonized process a test left
+          # running from the checks above) to discover and swap the content
+          # of between this git status and the read loop opening it — the
+          # earlier mktemp fix closed the PREDICTABLE-name version of that
+          # attack, but not this one, since mktemp's own file is still
+          # reopened by name for reading a moment later (Codex, on review
+          # of the mktemp fix). `shopt -s lastpipe` keeps the loop below in
+          # THIS shell rather than a subshell, so $unexpected set inside it
+          # survives past the pipe — verified directly
+          # (`shopt -s lastpipe; printf 'a\nb\n' | while read -r l; do
+          # out="$out$l,"; done; echo "$out"` prints "a,b,", not empty).
+          # `pipefail` still catches a genuine git-status failure the same
+          # way the temp-file form's bare command did — verified directly
+          # (`shopt -s lastpipe; set -eo pipefail; false | while read l; do
+          # :; done; echo unreached` never reaches "unreached").
+          # `--no-renames`: without it, a staged rename's -z record is TWO
+          # NUL-delimited fields for one change — "XY newpath", then a bare
+          # "oldpath" with NO status prefix at all — and this loop strips
+          # the first 3 bytes of every field uniformly. On the bare second
+          # field that silently eats the first 3 bytes of the OLD path
+          # instead of the 3-byte status prefix it assumes is there,
+          # corrupting a genuinely-changed filename into something else —
+          # Codex found this by picking an old path (a hypothetical
+          # "XXXchecks.md" renamed to "checks.md") whose corrupted form
+          # happens to land on the allowlist, hiding the rename entirely.
+          # Verified directly: `git status --porcelain -z` on a staged
+          # rename from XXXchecks.md to checks.md emits
+          # "R  checks.md\0XXXchecks.md\0" — that second field has no XY
+          # prefix. `--no-renames` reports the pair as an ordinary D/A
+          # instead, each with its own real prefix.
+          allow=("$MOD_FILE" "$SUM_FILE" checks.md deps-stat.txt report.md)
+          unexpected=""
+          git status --porcelain -z --untracked-files=all --no-renames | while IFS= read -r -d '' entry; do
+            path=${entry:3}
+            keep=1
+            for a in "${allow[@]}"; do
+              if [ "$path" = "$a" ]; then keep=0; break; fi
+            done
+            # `if`/`fi`, not `[ ... ] &&`: the loop body's own exit status
+            # is what the pipe reports to `pipefail` on its LAST iteration,
+            # and a `&&` whose left side is false (every ordinary run's
+            # allowlisted module/report changes) makes that whole
+            # statement — and so the loop, and so the pipeline — exit
+            # nonzero even though nothing is wrong, aborting every normal
+            # run at `set -e` (Codex, on review: verified directly,
+            # `shopt -s lastpipe; set -eo pipefail; printf 'a\0' | while
+            # IFS= read -r -d '' e; do [ 0 -eq 1 ] && x=1; done; echo
+            # unreached` never reaches "unreached"). An `if` with no
+            # `else` always exits 0 when its condition is false.
+            if [ "$keep" -eq 1 ]; then
+              unexpected="$unexpected$path"$'\n'
+            fi
+          done
+          unexpected=${unexpected%$'\n'}
+          if [ -n "$unexpected" ]; then
+            echo '::error::The batch touched files outside go.mod and go.sum. Not opening a PR — inspect these first:'
+            echo "$unexpected"
+            exit 1
+          fi
+          # IGNORED paths as a separate pass — `--ignored` alone collapses a
+          # fully-ignored directory to one entry, which is what makes
+          # looking affordable. Go builds nothing inside the tree, so any
+          # ignored file is something new and worth a human look: a check
+          # that writes one (`go build` in a command's own directory) should
+          # write it elsewhere. The run's own scratch files are exempt by
+          # exact name: a consumer whose
+          # .gitignore happens to match one (a broad `*.md` rule, say)
+          # reclassifies the workflow's own report as ignored, and without
+          # the exemption every weekly run would abort on a file this job
+          # wrote itself.
+          # Pipe, not a scratch file, and NUL-safe/status-failure-safe the
+          # same way the untracked pass above is — see its comment.
+          plantedallow=(report.md checks.md deps-stat.txt)
+          planted=""
+          git status --porcelain -z --ignored --no-renames | while IFS= read -r -d '' entry; do
+            case "$entry" in
+              '!! '*) path=${entry:3} ;;
+              *) continue ;;
+            esac
+            keep=1
+            for a in "${plantedallow[@]}"; do
+              if [ "$path" = "$a" ]; then keep=0; break; fi
+            done
+            # if/fi, not `[ ... ] &&` — see the untracked pass above.
+            if [ "$keep" -eq 1 ]; then
+              planted="$planted$path"$'\n'
+            fi
+          done
+          planted=${planted%$'\n'}
+          if [ -n "$planted" ]; then
+            echo '::error::The batch left unexpected IGNORED files in the tree. Not opening a PR — inspect these first:'
+            echo "$planted"
+            exit 1
+          fi
+          # Nothing may have touched either file since the engine settled them.
+          if [ "$(sha256sum -- "$MOD_FILE" "$SUM_FILE" | sha256sum | cut -d' ' -f1)" != "$MODULE_SHA" ]; then
+            echo '::error::go.mod or go.sum changed AFTER the engine resolved them: something in the check run rewrote one. Not opening a PR.'
+            exit 1
+          fi
+          # Staged for the artifact under fixed literal names:
+          # upload-artifact reads its path list as GLOB PATTERNS, so a
+          # metacharacter in the module's directory could silently drop one.
+          # Copied AFTER the tree checks so the copies never trip them.
+          cp -- "$MOD_FILE" handoff-go.mod
+          cp -- "$SUM_FILE" handoff-go.sum
+
+      - name: Hand off the dependency diff
+        if: steps.changed.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          # Fixed literal names — nothing here came from an input, so the
+          # action's glob reading cannot misinterpret any of them.
+          name: dependency-update
+          path: |
+            handoff-go.mod
+            handoff-go.sum
+            checks.md
+            deps-stat.txt
+            report.md
+          retention-days: 1
+          if-no-files-found: error
+
+  # Publishes. Runs on a fresh runner and executes no dependency code —
+  # Go's module commands below download and read dependencies but compile and
+  # run none of them — so the write token is never on a machine
+  # where an unreviewed dependency has run.
+  publish:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The environment whose secrets this job may read — see the
+    # `environment` input. Only this job declares it, so an environment-
+    # scoped credential is never delivered to the update job's runner.
+    environment: ${{ inputs.environment }}
+    permissions:
+      # This block scopes only the job's own auto-generated GITHUB_TOKEN.
+      # When a consumer supplies app-id/app-private-key below, the token
+      # this job actually uses is a separate GitHub App installation token,
+      # and its effective access comes from the App's OWN permissions (set
+      # at installation — see docs/GITHUB_APP.md), not from this block. Kept
+      # in step with what GITHUB_TOKEN would need regardless, since a
+      # consumer that omits the secrets still runs on it.
+      contents: write
+      pull-requests: write
+      # Dispatching the consumer's CI on the pushed branch is a write to the
+      # Actions API — granted HERE and not to the update job, so dependency
+      # code can never start a workflow.
+      actions: write
+    # Read into env because the secrets context is unavailable in the if:
+    # conditions below.
+    env:
+      # What `secrets: inherit` delivers from the environment above.
+      APP_ID: ${{ secrets.GO_UPDATE_APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GO_UPDATE_APP_PRIVATE_KEY }}
+      PAT: ${{ secrets.GO_UPDATE_PAT }}
+    steps:
+      # A partial credential mints no token either way; refuse it explicitly
+      # rather than silently falling back to GITHUB_TOKEN, which would read
+      # as "the App is wired up" while actually still hitting the approval
+      # gate docs/GITHUB_APP.md describes. Skipped once a PAT is set: the
+      # PAT is then what GH_TOKEN falls back to, so a leftover half-removed
+      # app-id from a migration must not fail a run the PAT can still serve.
+      - name: Refuse a half-supplied App credential
+        if: env.PAT == '' && (env.APP_ID == '') != (env.APP_PRIVATE_KEY == '')
+        run: |
+          echo "::error::GO_UPDATE_APP_ID and GO_UPDATE_APP_PRIVATE_KEY must both be set, or both left empty — one without the other mints no token."
+          exit 1
+
+      # Optional: a consumer that wired up docs/GITHUB_APP.md gets a
+      # short-lived installation token here instead of GITHUB_TOKEN, so the
+      # pull request this job opens is authored by a real collaborator and
+      # never trips the first-time-contributor approval gate on the
+      # consumer's own on: pull_request workflows — including this job's
+      # own dispatch fallback below, which the App token's identity being a
+      # real collaborator makes unnecessary. Pinned to a tag,
+      # as .github/zizmor.yml allows for GitHub's own actions.
+      # The App takes priority over a PAT: a PAT expires, and a repository
+      # moved to the App can still hold the old one -- tried first, that dead
+      # PAT sent every batch to GITHUB_TOKEN, which may not open pull requests
+      # at all (five Gradle consumers, 2026-12-19).
+      - name: Mint a GitHub App installation token
+        id: app-token
+        if: env.APP_ID != '' && env.APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ env.APP_ID }}
+          private-key: ${{ env.APP_PRIVATE_KEY }}
+          # Named explicitly rather than left to inherit the App's whole
+          # installation grant — matches docs/GITHUB_APP.md's two
+          # permissions exactly, so the minted token can never be wider
+          # than what this job actually uses even if the App is later
+          # installed with more (zizmor: github-app).
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          # The exact commit the update job tested, not the branch tip.
+          ref: ${{ needs.update.outputs.base }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0  # v5.0.0
+        with:
+          name: dependency-update
+          # Its own directory, so no artifact filename can collide with a
+          # consumer's real path.
+          path: .dependency-update
+
+      # The artifact traveled through a machine that ran dependency code;
+      # check it against the fingerprint taken before any of that ran. The
+      # fingerprint came across as a job output, which lives in the runner's
+      # control plane rather than on that machine's disk. go.mod and go.sum
+      # rode the artifact under fixed handoff names and are restored to their
+      # true paths here; both are tracked, so the directory exists.
+      - name: Check the artifact against the pre-check fingerprint
+        env:
+          MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
+          # Update-job outputs enter every run block in this job through
+          # env, never inline: `${{ }}` expands into the script BEFORE bash
+          # runs, so an output forged on the update runner (the file-command
+          # channel its checks step documents as closable only casually)
+          # would otherwise become code under this job's write token. As env
+          # it is data, and a forged value is bounded to a failed
+          # comparison.
+          MODULE_SHA: ${{ needs.update.outputs.module_sha }}
+          CHECKS_SHA: ${{ needs.update.outputs.checks_sha }}
+        run: |
+          set -euo pipefail
+          mv -- .dependency-update/checks.md .dependency-update/deps-stat.txt .dependency-update/report.md .
+          cp -- .dependency-update/handoff-go.mod "$MOD_FILE"
+          cp -- .dependency-update/handoff-go.sum "$SUM_FILE"
+          rm -rf -- .dependency-update
+          [ "$(sha256sum -- "$MOD_FILE" "$SUM_FILE" | sha256sum | cut -d' ' -f1)" = "$MODULE_SHA" ] \
+            || { echo '::error::go.mod and go.sum do not match what the update job resolved.'; exit 1; }
+          # checks.md gates the PR title and auto-merge (the verdict step
+          # below derives them from its content), so it gets the same
+          # artifact-vs-control-plane check as the module files. deps-stat.txt
+          # and report.md stay unverified on purpose: purely informational,
+          # they gate nothing.
+          [ "$(sha256sum -- checks.md | cut -d' ' -f1)" = "$CHECKS_SHA" ] \
+            || { echo '::error::checks.md does not match what the update job recorded.'; exit 1; }
+
+      # The update job used to report a `passed` boolean about its own checks —
+      # produced inside the same untrusted step that ran dependency
+      # code, so a compromised module's background process
+      # could append `passed=true` to the step's real $GITHUB_OUTPUT after
+      # the honest write (later duplicate keys win; the runner captures the
+      # file only at step end) and the PR would title itself clean, and arm
+      # auto-merge, while checks.md showed ❌ lines in the same body.
+      # Deriving the verdict HERE, from checks.md's own fingerprint-verified
+      # content, collapses those two independently-forgeable signals to one:
+      # the file this job just checked. Not a complete fix — a forger who
+      # fakes checks.md consistently with its own fingerprint inside the
+      # step's window still isn't caught — but it matches the posture the
+      # sibling npm-update already took for the same gap.
+      #
+      # Fails closed: a line that doesn't match the exact format the checks
+      # step writes, a check identity the consumer didn't configure, or a
+      # configured check recorded a different number of times than it was
+      # configured are all treated as failed, never silently passed. The
+      # configured list is trusted ground truth here: it comes from the
+      # consumer's own workflow file via workflow_call, not from anything
+      # the update runner produced.
+      - name: Derive the check verdict from checks.md, not the untrusted job's own report
+        id: verdict
+        env:
+          CHECKS: ${{ inputs.checks }}
+        run: |
+          set -euo pipefail
+          declare -A expected_count recorded_count
+          while IFS= read -r cmd; do
+            [ -z "$cmd" ] && continue
+            expected_count["$cmd"]=$(( ${expected_count["$cmd"]:-0} + 1 ))
+          done <<< "$CHECKS"
+          failed=0
+          # `|| [ -n "$line" ]` picks up a final line with no trailing
+          # newline — checks.md as the update job writes it always ends in
+          # one, but a forged or truncated file might not, and a plain
+          # `while read` would silently drop (and never validate) that
+          # last line.
+          #
+          # Each line is matched against the EXPECTED renderings built
+          # from the trusted config — never parsed generically out of its
+          # backtick delimiters. A configured command may itself contain
+          # backticks (`echo \`date\``, legal shell), which the writer
+          # embeds verbatim; a delimiter-parsing regex would refuse that
+          # line and fail a batch whose check genuinely passed (Codex
+          # review). Fixed-string comparison per configured command has no
+          # such blind spot, and an unmatched line still fails closed.
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            matched=''
+            for cmd in "${!expected_count[@]}"; do
+              if [ "$line" = "- ✅ \`$cmd\`" ]; then
+                matched=$cmd
+                is_failed=0
+                break
+              fi
+              prefix="- ❌ \`$cmd\` (exit "
+              rest=${line#"$prefix"}
+              if [ "$rest" != "$line" ] && [[ "$rest" =~ ^[0-9]+\)$ ]]; then
+                matched=$cmd
+                is_failed=1
+                break
+              fi
+            done
+            if [ -z "$matched" ]; then
+              echo "::error::checks.md has a line that records no configured check in the canonical format — treating as failed rather than guessing: $line"
+              echo 'passed=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            recorded_count["$matched"]=$(( ${recorded_count["$matched"]:-0} + 1 ))
+            [ "$is_failed" -eq 1 ] && failed=1
+          done < checks.md
+          for cmd in "${!expected_count[@]}"; do
+            if [ "${recorded_count[$cmd]:-0}" -ne "${expected_count[$cmd]}" ]; then
+              echo "::error::checks.md records '$cmd' ${recorded_count[$cmd]:-0} time(s), expected ${expected_count[$cmd]} — treating as failed rather than guessing."
+              echo 'passed=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          if [ "$failed" -eq 1 ]; then
+            echo 'passed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'passed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch the validator
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          repository: mikelward/go-update
+          # The same pin the update job used — the revision of the workflow
+          # that is running, read from the runner's own context rather than
+          # from anything the update job reported. The batch is validated
+          # under the rules that resolved it, and nothing the untrusted job
+          # writes can choose what code runs here.
+          ref: ${{ job.workflow_sha }}
+          path: .go-update
+          persist-credentials: false
+
+      - name: Set up the module's own Go version
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          # A cache written here could carry what dependency code left behind
+          # into a later run.
+          cache: false
+
+      # The authoritative check on what this commit contains, and the reason
+      # it lives HERE: this runner has executed no dependency code, so the
+      # committed go.mod and the registry's answers are both out of the
+      # batch's reach. check-go-update.mjs says what it re-derives. The
+      # artifact and its fingerprint both came from a machine that ran the
+      # batch's own code, so neither is evidence of anything by itself.
+      - name: Re-validate the dependency diff from a clean context
+        env:
+          MODULE_DIR: ${{ inputs.module-dir }}
+          COOLDOWN_DAYS: ${{ inputs.cooldown-days }}
+        run: |
+          set -euo pipefail
+          node .go-update/check-go-update.mjs \
+            --module-dir "$MODULE_DIR" --cooldown-days "$COOLDOWN_DAYS"
+          rm -rf .go-update
+
+      # A stored PAT expires or is revoked and nothing else here notices: from
+      # 2026-11-21 every consumer's batch died at its first push with "Invalid
+      # username or token", one red scheduled run a week that nobody read, and
+      # weeks of updates (security fixes included) never opened a PR (the
+      # npm-update twin found it). So ask GitHub first. A 401 means the
+      # credential itself is dead, and the batch falls back to GITHUB_TOKEN --
+      # whose PR the CI dispatch below already covers -- and says so at the
+      # top of the body. Anything else (a network or API failure) stops the
+      # run rather than guessing which credential to use.
+      - name: Check the batch credential still works
+        id: credential
+        if: env.PAT != '' || steps.app-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || env.PAT }}
+        run: |
+          set -uo pipefail
+          err=$(mktemp)
+          if gh api "repos/${GITHUB_REPOSITORY}" --jq .id >/dev/null 2>"$err"; then
+            echo 'rejected=false' >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 401' "$err"; then
+            echo "::warning::GitHub rejected the batch credential (HTTP 401): it has expired or been revoked. Opening this batch's PR as GITHUB_TOKEN instead; renew the credential in this repository's environment."
+            echo 'rejected=true' >> "$GITHUB_OUTPUT"
+          else
+            cat "$err" >&2
+            echo "::error::Could not check the batch credential (not a 401, so not a dead token) -- stopping rather than guessing which credential to use."
+            exit 1
+          fi
+
+      - name: Stop if the default branch moved while the checks ran
+        env:
+          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && (steps.app-token.outputs.token || env.PAT) || github.token }}
+          # Data, not script text — an apostrophe is legal in a git ref
+          # name.
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Env, not inline — see the fingerprint step.
+          BASE: ${{ needs.update.outputs.base }}
+        run: |
+          set -euo pipefail
+          # Percent-encoded: the argument is a URL path, and characters
+          # like `#` are legal in a ref name.
+          encoded=$(printf %s "$DEFAULT_BRANCH" | jq -sRr @uri)
+          current=$(gh api "repos/${{ github.repository }}/commits/$encoded" --jq .sha)
+          if [ "$current" != "$BASE" ]; then
+            echo "::error::$DEFAULT_BRANCH moved from $BASE to $current while the checks ran, so the verified batch and the branch it would land on no longer match. Re-run the workflow."
+            exit 1
+          fi
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && (steps.app-token.outputs.token || env.PAT) || github.token }}
+          MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
+          SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
+          # As git pathspecs the paths are data too: `git add` with
+          # a name carrying pathspec syntax (`*`, `?`) would otherwise
+          # glob and stage the restored report files alongside them.
+          GIT_LITERAL_PATHSPECS: '1'
+          # Data, not script text — a quote or $() in a consumer's input
+          # must never change what this write-enabled job executes.
+          COMMIT_PREFIX: ${{ inputs.commit-prefix }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          # Whether THIS run authored with a real collaborator's identity —
+          # a PAT or a minted App token — rather than GITHUB_TOKEN. Not
+          # whether the pull request it ends up using was actually opened
+          # with one. An adopted rerun can reuse a PR an earlier, default-
+          # token attempt opened; the script below derives the real
+          # nondefault_opened_pr from this plus whether it pushed or
+          # created the PR itself.
+          NONDEFAULT_TOKEN_USED: ${{ steps.credential.outputs.rejected != 'true' && (env.PAT != '' || steps.app-token.outputs.token != '') }}
+          # A credential the check step found dead: the body says so, and
+          # where to renew it.
+          CREDENTIAL_REJECTED: ${{ steps.credential.outputs.rejected == 'true' }}
+          CREDENTIAL_ENVIRONMENT: ${{ inputs.environment }}
+          # Always GITHUB_TOKEN, never the App token: this step's own
+          # GH_TOKEN prefers the App's installation token when one was
+          # minted, but the Actions API read below needs Actions:Read,
+          # which docs/GITHUB_APP.md deliberately does not ask the App to
+          # have (Contents + pull requests only). GITHUB_TOKEN always has
+          # it — it is the job that scheduled this very run.
+          DEFAULT_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # From THIS job's own "Derive the check verdict" step — computed
+          # from fingerprint-verified checks.md — never the untrusted
+          # update job's own report of itself. Env, not inline — see the
+          # fingerprint step. PASSED also drives the auto-merge arming
+          # later in this same step.
+          PASSED: ${{ steps.verdict.outputs.passed }}
+        run: |
+          set -euo pipefail
+          # `deps/go-update-`, not the siblings' `deps/update-`: a consumer can
+          # run a sibling too, and each closes the earlier batches it finds
+          # under its own prefix.
+          #
+          # Keyed on the RUN's date: consumers run often, so a month-scoped
+          # name would collide with the previous run's branch. The date is
+          # the run's immutable created_at, NOT the wall clock — a rerun
+          # after UTC midnight would otherwise compute a different name,
+          # miss the earlier attempt's branch, and open a duplicate PR for
+          # the same batch. (run_started_at won't do: it moves to the
+          # latest attempt.) GH_TOKEN overridden for just this command —
+          # see DEFAULT_TOKEN above.
+          created=$(GH_TOKEN="$DEFAULT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
+          today=${created%%T*}
+          branch="deps/go-update-$today"
+
+          # An empty prefix means a bare subject — no stray leading space.
+          #
+          # The batch commit's subject is always the bare line, whatever the
+          # verdict; only the PR title carries the "— CHECKS FAILING" marker.
+          # A rebase merge keeps the commit subject, so a batch fixed by hand
+          # after a red first run used to merge with the marker still in its
+          # subject, and a consumer that ships subjects as release notes
+          # published it (snoozemo's Gradle batch, 2026-12-20). The title
+          # warns a reviewer; the subject is what lands on main.
+          subject="${COMMIT_PREFIX:+$COMMIT_PREFIX }Update Go dependencies"
+          #
+          # No date in the title or subject, deliberately. The subject
+          # becomes the merged commit's subject, and a consumer that ships commit subjects as
+          # release notes puts that subject in front of users — where a run
+          # date is the one part that varies and the one part a user cannot
+          # act on, so it reads as a build stamp that leaked in. Nothing is
+          # lost: the commit carries its own author date, the branch is
+          # still `deps/go-update-$today`, and the PR records when it opened.
+          # Don't add it back to tell weekly batches apart.
+          if [ "$PASSED" != 'true' ]; then
+            title="${COMMIT_PREFIX:+$COMMIT_PREFIX }Update Go dependencies — CHECKS FAILING"
+            verdict='**One or more checks failed.** Do not merge until they are fixed — the failures are real, not flakes to route around.'
+          else
+            title="${COMMIT_PREFIX:+$COMMIT_PREFIX }Update Go dependencies"
+            verdict='All checks passed in the job that produced this branch.'
+          fi
+
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          # Never force-push: the PR body tells reviewers to push fixes to
+          # this branch. If today's branch already exists there are two
+          # cases, and a RERUN of this very run is the common one: adopt the
+          # existing branch when its go.mod and go.sum are the verified
+          # artifact (it is this run's own earlier attempt — reuse
+          # it and its PR instead of duplicating them). Anything else is a
+          # different batch, so take a run+attempt-scoped name of its own —
+          # attempt-scoped so a rerun after a fallback push cannot collide
+          # with the earlier attempt's fallback and be rejected.
+          adopt=false
+          if git ls-remote --exit-code --heads "$remote" "$branch" >/dev/null 2>&1; then
+            git fetch --quiet "$remote" "refs/heads/$branch"
+            # Adoption vouches for the WHOLE branch, so the whole branch is
+            # what gets checked: its complete diff against the recorded base
+            # must be exactly the files the verified batch changes, those
+            # files must match it, the head must be exactly ONE commit past
+            # the base — the shape this run's own earlier attempt pushed —
+            # AND that commit's entire message must be the subject THIS run
+            # intends to merge. The tree checks alone would also admit a
+            # change-plus-revert history whose net diff is clean (a rebase
+            # merge would replay those junk commits into main), and the
+            # message check covers the channel the tree checks can't see: a
+            # rebase merge preserves the commit subject, so a branch from
+            # before the subject stopped carrying the "— CHECKS FAILING"
+            # marker, or a message amended after the fact, must refuse adoption and take a fresh
+            # branch with the right subject instead. (`-z` so a path git
+            # would quote still compares literally.)
+            diff_paths=$(git diff -z --name-only HEAD FETCH_HEAD | tr '\0' '\n' | sed '/^$/d')
+            batch_paths=$(git diff -z --name-only HEAD | tr '\0' '\n' | sed '/^$/d')
+            if [ "$diff_paths" = "$batch_paths" ] \
+               && [ "$(git rev-list --count HEAD..FETCH_HEAD)" = "1" ] \
+               && [ "$(git log -1 --format=%B FETCH_HEAD)" = "$subject" ] \
+               && git diff --quiet FETCH_HEAD -- "$MOD_FILE" "$SUM_FILE"; then
+              adopt=true
+              # The exact commit adoption vouched for — auto-merge below is
+              # bound to it, so a push landing after this fingerprint cannot
+              # ride the arming.
+              validated_head=$(git rev-parse FETCH_HEAD)
+              echo "Adopting existing branch $branch — base plus exactly the verified batch (a rerun)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              # This run supersedes the earlier attempt: whatever armed the
+              # existing branch's PR was computed by an older run, and this
+              # run's verdict may be exactly what should hold that batch
+              # back. Disarm it before falling back, so an outdated arming
+              # cannot merge past today's result; the fallback PR below
+              # carries this run's own verdict and its own arming.
+              oldpr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${branch}&state=open" \
+                --jq '[.[] | select(.base.ref == env.DEFAULT_BRANCH)][0].number // empty')
+              if [ -n "$oldpr" ]; then
+                # The disarm and the verify are separate on purpose:
+                # --disable-auto exits nonzero both when auto-merge was
+                # never armed (the common case, fine) and when the API call
+                # failed (an armed PR still armed — not fine), so the exit
+                # code proves nothing. Only reading the state back does, and
+                # a state that cannot be read or is still armed is a STOP:
+                # continuing would leave a superseded PR able to merge past
+                # this run's verdict.
+                gh pr merge --disable-auto "$oldpr" >/dev/null 2>&1 || true
+                armed=$(gh pr view "$oldpr" --json autoMergeRequest --jq '.autoMergeRequest != null') || {
+                  echo "::error::could not confirm the auto-merge state of superseded PR #$oldpr — not continuing while it may still be armed."
+                  exit 1
+                }
+                if [ "$armed" != 'false' ]; then
+                  echo "::error::auto-merge on superseded PR #$oldpr could not be disarmed — not continuing while it is armed."
+                  exit 1
+                fi
+                echo "Auto-merge on PR #$oldpr is confirmed disarmed — its branch is superseded by this run." >> "$GITHUB_STEP_SUMMARY"
+              fi
+              branch="$branch-run${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+              echo "Today's branch already exists with different content; using $branch instead." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$adopt" != true ]; then
+            # Belt and braces on a fresh runner where nothing has run.
+            git config --global core.hooksPath /dev/null
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git switch -c "$branch"
+            # Stage by name: the artifact only carries these files, but
+            # naming them keeps that true even if it ever carries
+            # more.
+            git add -- "$MOD_FILE" "$SUM_FILE"
+            git commit -q -m "$subject"
+            git push "$remote" "HEAD:refs/heads/$branch"
+            validated_head=$(git rev-parse HEAD)
+          fi
+
+          # A PR opened under GITHUB_TOKEN's identity DOES trigger a
+          # consumer's own `on: pull_request` workflows, same as any other —
+          # but GitHub gates that run pending manual approval, since
+          # GITHUB_TOKEN's identity (github-actions[bot]) is not a
+          # repository collaborator, and nothing runs until someone clicks
+          # approve (docs/GITHUB_APP.md). Dispatch sidesteps the gate: ask
+          # for one explicitly against the branch just pushed, naming the PR
+          # so the consumer's CI can bind the run to it. Only a PR someone
+          # retargeted from the default branch is left alone and a fresh,
+          # correctly-based one opened beside it (GitHub allows one open PR
+          # per head+base pair, so the create succeeds) — the adoption
+          # checks above compared the branch's tree against that base, so a
+          # retargeted PR would otherwise merge the verified batch into a
+          # branch nobody validated against.
+          pr_opened_here=false
+          pr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${branch}&state=open" \
+            --jq '[.[] | select(.base.ref == env.DEFAULT_BRANCH)][0].number // empty')
+          if [ -z "$pr" ]; then
+            pr_url=$(gh pr create --title "$title" \
+              --body 'Opening — the checks report lands in a moment.' \
+              --base "$DEFAULT_BRANCH" --head "$branch")
+            pr=${pr_url##*/}
+            pr_opened_here=true
+          fi
+
+          # Close the earlier batch PRs this one supersedes. Consumers run
+          # often, and each batch is computed afresh from the default
+          # branch, so an earlier batch still open (blocked on a check, say)
+          # is only noise: left alone, one blocked batch grew a new open PR
+          # every run. A PR with any commit not authored by a bot (a hand
+          # fix pushed onto the batch branch, or an "Update branch" merge)
+          # stays open, since closing it would throw that work away. Every
+          # failure here is a warning, never a stop: today's PR is already
+          # open and still needs its checks report and arming below. Only
+          # OLDER batches are closed: a rerun of yesterday's run (its branch
+          # is dated by the run's created_at) must not close today's.
+          #
+          # batch_key orders batches by the date in the branch name, then
+          # by PR number: numbers only grow, while a branch name says
+          # nothing about order within a day (this step deletes a closed
+          # batch's branch, so a third run can reuse the plain-date name
+          # after a fallback). `$1` is the branch, `$2` the PR number. A
+          # name that is neither `deps/go-update-DATE` nor its same-day
+          # fallback `deps/go-update-DATE-runN-M` isn't a batch.
+          batch_key() {
+            local rest=${1#deps/go-update-} date
+            date=${rest:0:10}
+            rest=${rest:10}
+            [[ $date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+            [[ -z $rest || $rest =~ ^-run[0-9]+-[0-9]+$ ]] || return 1
+            [[ $2 =~ ^[0-9]+$ ]] || return 1
+            printf '%s-%012d' "$date" "$((10#$2))"
+          }
+          close_superseded() {
+            local olds old ref others key current
+            current=$(batch_key "$BRANCH" "$pr") || { echo "::warning::$BRANCH is not a batch branch name; closing no earlier batches."; return 0; }
+            if ! olds=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${DEFAULT_BRANCH}&per_page=100" \
+              --jq '.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith("deps/go-update-")) and .head.ref != env.BRANCH) | "\(.number) \(.head.ref)"'); then
+              echo "::warning::Could not list earlier batch PRs; any still open stay open."
+              return 0
+            fi
+            while read -r old ref; do
+              [ -n "$old" ] || continue
+              if ! key=$(batch_key "$ref" "$old") || [[ ! $key < $current ]]; then
+                continue
+              fi
+              # One line per commit, across every page. GitHub lists at most 250
+              # commits on a PR, so a longer one may hide a person's: keep it open.
+              if ! authors=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/$old/commits?per_page=100" \
+                --jq '.[] | if ((.author.login // "") | endswith("[bot]")) then "bot" else "person" end'); then
+                echo "::warning::Could not read the commits of PR #$old; leaving it open."
+                continue
+              fi
+              total=$(grep -c . <<<"$authors" || true)
+              others=$(grep -c '^person$' <<<"$authors" || true)
+              if [ "$total" -ge 250 ]; then
+                echo "PR #$old has more commits than GitHub lists, so it stays open beside #$pr." >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              if [ "$others" != 0 ]; then
+                echo "PR #$old has commits not from a bot, so it stays open beside #$pr." >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              if gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/$old/comments" \
+                   -f body="Superseded by #$pr, a newer batch." >/dev/null \
+                 && gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/$old" -f state=closed >/dev/null; then
+                echo "Closed PR #$old, superseded by #$pr." >> "$GITHUB_STEP_SUMMARY"
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/$ref" >/dev/null \
+                  || echo "::warning::Closed PR #$old but could not delete its branch $ref."
+              else
+                echo "::warning::Could not close PR #$old, which #$pr supersedes."
+              fi
+            done <<< "$olds"
+          }
+          export BRANCH="$branch"
+          close_superseded
+
+          # NONDEFAULT_TOKEN_USED says only that THIS invocation had a PAT
+          # or minted App token available — not that the pull request open
+          # above actually used it. An adopted rerun (adopt=true) reuses
+          # whatever PR an EARLIER attempt already opened, possibly under
+          # GITHUB_TOKEN if the credential was added between attempts, with
+          # no push and no `gh pr create` of its own to carry the real
+          # identity. Only trust the native trigger when this run itself did
+          # one of the two things that puts that identity on the wire:
+          # pushed the branch fresh (adopt != true, above) or created the
+          # pull request here (pr_opened_here). Otherwise fall back to
+          # dispatching same as the GITHUB_TOKEN case — a possibly-redundant
+          # CI run is far cheaper than one that silently never starts.
+          nondefault_opened_pr=false
+          if [ "$NONDEFAULT_TOKEN_USED" = 'true' ] && { [ "$adopt" != true ] || [ "$pr_opened_here" = true ]; }; then
+            nondefault_opened_pr=true
+          elif [ "$pr_opened_here" != true ]; then
+            # A PR an earlier attempt opened: who opened it is on the PR
+            # itself. Anyone but GITHUB_TOKEN's bot started its own
+            # `pull_request` round when it opened it, so a dispatch would
+            # only run CI twice, and "CI was not started" would be false
+            # (stopdash#1774, 2026-12-18: two dispatched runs, the second
+            # adopted the App's PR). An unreadable author dispatches, the
+            # cheaper mistake.
+            if pr_author=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/$pr" --jq .user.login); then
+              if [ -n "$pr_author" ] && [ "$pr_author" != 'github-actions[bot]' ]; then
+                nondefault_opened_pr=true
+              fi
+            else
+              echo "::warning::Could not read who opened PR #$pr; dispatching CI in case nothing else starts it."
+            fi
+          fi
+
+          # Clear any stale auto-merge from a prior attempt NOW, before the
+          # CI dispatch below: a required check going green while this step
+          # is still editing the body would otherwise merge on an arming
+          # this attempt never made. From here to the arming at the bottom,
+          # the PR has no auto-merge at all; the passing path re-arms it,
+          # pinned to the validated head. Same disarm-then-verify shape as
+          # the superseded-branch case above.
+          gh pr merge --disable-auto "$pr" >/dev/null 2>&1 || true
+          armed=$(gh pr view "$pr" --json autoMergeRequest --jq '.autoMergeRequest != null') || {
+            echo "::error::could not confirm the auto-merge state of PR #$pr — not continuing while a stale arming may survive."
+            exit 1
+          }
+          if [ "$armed" != 'false' ]; then
+            echo "::error::a stale auto-merge on PR #$pr could not be disarmed — not continuing while it is armed."
+            exit 1
+          fi
+
+          ci_started=false
+          if [ "$nondefault_opened_pr" != 'true' ] && [ -n "$CI_WORKFLOW" ]; then
+            # GH_TOKEN overridden to $DEFAULT_TOKEN here too, same as the
+            # actions/runs read above: this branch runs whenever a PAT or
+            # App token was available but didn't open the PR (an adopted
+            # rerun of a default-token PR), so the ambient $GH_TOKEN can
+            # still be that credential — and docs/GITHUB_APP.md
+            # scopes the credential to Contents +
+            # pull requests only, deliberately excluding Actions:write, so
+            # neither can dispatch a workflow.
+            if GH_TOKEN="$DEFAULT_TOKEN" gh workflow run "$CI_WORKFLOW" --ref "$branch" -f pr="$pr"; then
+              ci_started=true
+            else
+              echo "Could not start CI on $branch; the PR body says so." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          {
+            if [ "$CREDENTIAL_REJECTED" = true ]; then
+              # An empty `environment` input reads the repository's own
+              # secrets, so name whichever place the credential came from.
+              if [ -n "${CREDENTIAL_ENVIRONMENT:-}" ]; then
+                where="this repository's \`$CREDENTIAL_ENVIRONMENT\` environment"
+              else
+                where="this repository's secrets"
+              fi
+              echo '> [!WARNING]'
+              echo '> **The batch credential has expired or been revoked** (GitHub answered'
+              echo '> HTTP 401), so this PR was opened as `GITHUB_TOKEN`. Renew it in'
+              echo "> $where, or every batch keeps falling back like this one."
+              echo
+            fi
+            echo 'Every Go requirement moved to its newest eligible stable release. No new'
+            echo 'major versions, and no new minor versions before v1 unless an updated'
+            echo 'module requires one: those need a deliberate migration. The `go` line is'
+            echo 'untouched.'
+            echo
+            cat report.md
+            echo '## Checks'
+            echo
+            cat checks.md
+            echo
+            echo "$verdict"
+            echo
+            # Nothing prints for a native `on: pull_request` trigger
+            # (nondefault_opened_pr) or a successful dispatch (ci_started) —
+            # in both cases CI is already running and the checks report says
+            # so. Only the case where neither started CI needs a reviewer's
+            # attention.
+            if [ "$nondefault_opened_pr" != 'true' ] && [ "$ci_started" != true ]; then
+              echo '> **CI was not started on this branch by this job, so the checks above'
+              echo '> are the only ones that ran here.** Check this pull request'"'"'s checks'
+              echo '> tab for one waiting on manual approval, or push any commit to the branch'
+              echo '> and CI runs normally from then on.'
+            fi
+            echo
+            echo '## Changed'
+            echo
+            echo '```'
+            cat deps-stat.txt
+            echo '```'
+            echo
+            echo '---'
+            echo '_Opened by the scheduled go-update workflow._'
+          } > body.md
+
+          # A transient API failure here must not strand the PR on its
+          # placeholder body under `set -e` — the assignment below still has
+          # to run, because the assignee is how an unattended PR gets seen.
+          edited=false
+          for _ in 1 2 3; do
+            if gh pr edit "$pr" --title "$title" --body-file body.md; then
+              edited=true
+              break
+            fi
+            sleep 5
+          done
+          if [ "$edited" != true ]; then
+            echo "::warning::Could not publish the PR body for #$pr; it still carries the placeholder."
+          fi
+
+          # mesh#533, the first PR this workflow ever opened under the
+          # App's identity, got no automatic Codex review — the connector's
+          # webhook trigger apparently doesn't fire for an App-authored PR
+          # the way it does for a human or GITHUB_TOKEN one. A required
+          # `codex` status that never gets set leaves the PR silently stuck
+          # until someone notices, which defeats the point of the merge
+          # gate, so nudge it explicitly whenever this run opened the PR
+          # under a non-default identity — a PAT's is a real user account
+          # rather than an App or a bot, so it likely gets the native
+          # trigger a human-opened PR does, but that's unconfirmed and the
+          # nudge is harmless when redundant, so it fires either way rather
+          # than betting the merge gate on an assumption. Retried like the
+          # body edit above: a rerun of THIS attempt doesn't get another
+          # chance, since a later rerun adopts the existing PR (adopt=true,
+          # pr_opened_here=false) and nondefault_opened_pr goes false with
+          # it — so a nudge that never leaves this loop is not recoverable
+          # except by a human noticing and commenting manually. Harmless if
+          # Codex reacts on its own first either way — the nudge just asks
+          # for a second look.
+          if [ "$nondefault_opened_pr" = 'true' ]; then
+            nudged=false
+            for _ in 1 2 3; do
+              if gh pr comment "$pr" --body '@codex review'; then
+                nudged=true
+                break
+              fi
+              sleep 5
+            done
+            if [ "$nudged" != true ]; then
+              echo "Could not post the @codex review nudge on #$pr after 3 attempts — it needs a manual \`@codex review\` comment." \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          # Arm auto-merge so a clean batch lands unattended; the ruleset's
+          # required checks do the reviewing. ONLY when this run's own
+          # checks passed: auto-merge waits for the ruleset's requirements,
+          # and a consumer whose ruleset requires little (or whose CI
+          # dispatch failed, leaving nothing red on the PR) would otherwise
+          # merge a batch this very workflow titled CHECKS FAILING. A
+          # failing batch stays open, assigned, and waits for a human.
+          # Non-fatal: repos without auto-merge allowed just fall back to
+          # manual.
+          #
+          # And only where the ruleset requires branches up to date (strict
+          # required status checks). Auto-merge can fire long after this
+          # job ends, the base-moved check above ran once, and
+          # --match-head-commit closes only the ARMING-time race (a
+          # concurrent push between the fingerprint and this call) — it is
+          # not a binding stored on the auto-merge request, so it cannot
+          # veto a head that changes later. Without the strict policy, a
+          # base advancing while auto-merge waits would merge this batch
+          # against manifests it was never validated with. WITH it, the
+          # merge blocks until someone with write access updates the
+          # branch, and the merged tree must then pass the ruleset's
+          # required checks before auto-merge fires — the revalidation is
+          # the consumer's own required CI, which is why the ruleset must
+          # require it. A push by a user without write access
+          # disables auto-merge outright, GitHub's own rule. The policy is
+          # verified rather than assumed, and an unreadable answer counts
+          # as absent: fail closed to a manual merge. (Effective rules come
+          # from the rulesets API; the ruleset is how these repos protect
+          # main.)
+          # The rules list is paginated; --paginate --slurp gathers every
+          # page into one array of pages, so a rule past page one cannot
+          # read as "policy absent". --slurp cannot combine with --jq (gh
+          # rejects the pair outright), so the query is a separate jq
+          # invocation. GH_TOKEN overridden to $DEFAULT_TOKEN here too, same
+          # as the Actions-API sites above: this is a read no write is
+          # riding on, and the credential
+          # docs/GITHUB_APP.md describes is not asked to cover it — a third permission
+          # (Administration: read) just for this one diagnostic query isn't
+          # worth the extra grant.
+          auto_merge=false
+          strict=$(GH_TOKEN="$DEFAULT_TOKEN" gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/rules/branches/$(printf %s "$DEFAULT_BRANCH" | jq -sRr @uri)" \
+            | jq '[.[][] | select(.type == "required_status_checks")
+                         | .parameters.strict_required_status_checks_policy] | any') || strict=false
+          if [ "$PASSED" = 'true' ] && [ "$strict" = 'true' ]; then
+            # Any stale arming was cleared right after the PR was
+            # identified, so the only arming that can exist after this line
+            # is one bound to the exact commit this run validated (the
+            # adopted FETCH_HEAD or the commit just pushed): a concurrent
+            # push to the branch between the fingerprint and this call would
+            # otherwise be what a thin ruleset auto-merges. With the pin,
+            # that race makes this command fail — and then the PR simply has
+            # no auto-merge and waits for a human.
+            if gh pr merge --auto --rebase --match-head-commit "$validated_head" "$pr"; then
+              auto_merge=true
+            else
+              echo 'Could not arm auto-merge — the PR is open and waits for a manual merge.' \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+          elif [ "$PASSED" != 'true' ]; then
+            # No arming here, and none survives from before: a prior
+            # attempt's request was cleared before CI was dispatched, so the
+            # required checks going green cannot merge a PR titled
+            # CHECKS FAILING.
+            echo 'Checks failed, so auto-merge was deliberately not armed (and any earlier arming was cleared).' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Auto-merge was not armed: the base branch ruleset does not require branches to be up to date, so a base advance while auto-merge waited could merge this batch against code it was never resolved with. Merge manually, or add the strict status-check policy to the ruleset.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Put it in front of a human only when one has to act: the checks
+          # failed, a review flagged it, or nothing will merge it on its own.
+          # A clean batch with auto-merge armed lands by itself, and assigning
+          # it anyway sent a notification for every batch once the App, not
+          # the owner's PAT, opened them (2026-12-18) -- GitHub had dropped
+          # the owner's self-request silently. Non-fatal: an
+          # opened-but-unassigned PR is recoverable. Armed is not enough when
+          # nothing started CI: the required checks then wait on a person,
+          # and auto-merge with them (Codex, go-update#44).
+          if [ "$auto_merge" != true ] || { [ "$nondefault_opened_pr" != 'true' ] && [ "$ci_started" != true ]; }; then
+            reviewer="$GITHUB_REPOSITORY_OWNER"
+            if ! gh pr edit "$pr" --add-assignee "$reviewer" --add-reviewer "$reviewer"; then
+              echo "Could not assign or request review from @$reviewer — the PR is open and needs a look." \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+  # Tells the owner when the batch breaks, and says so once it works again.
+  # A failed scheduled run otherwise only shows as a red X on the Actions tab,
+  # and travelmo's batch failed every run for a month (2026-11) before anyone
+  # looked. One open issue per consumer, titled after the caller's workflow,
+  # @-mentioning and assigned to the repository owner: a new failure opens it
+  # (or comments on it while it is still open), and the first run that
+  # finishes cleanly closes it. Runs on GITHUB_TOKEN, so the caller has to
+  # grant `issues: write` alongside the other three (see README.md).
+  report:
+    needs: [update, publish]
+    # always(): a failure upstream is exactly when this job has to run. A
+    # cancelled run (stopped by hand, or a newer run took its place) says
+    # nothing about whether the batch works, so it neither opens nor closes
+    # anything.
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_RESULT: ${{ needs.update.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          title="$GITHUB_WORKFLOW is failing"
+          owner="$GITHUB_REPOSITORY_OWNER"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          # A job that timed out reports `cancelled` while the run itself was
+          # not (the `if:` above filters those), so treat it as a failure.
+          failed=""
+          case "$UPDATE_RESULT" in failure|cancelled) failed="update" ;; esac
+          case "$PUBLISH_RESULT" in failure|cancelled) failed="${failed:+$failed and }publish" ;; esac
+
+          # The open issue with this exact title, if any. Pull requests share
+          # the issues list, so skip them; jq --arg keeps a quote in the
+          # workflow's name from breaking the filter.
+          existing=""
+          page=1
+          while :; do
+            issues=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100&page=$page")
+            existing=$(printf '%s' "$issues" | jq -r --arg t "$title" \
+              'map(select(.pull_request == null and .title == $t)) | first | .number // empty')
+            if [ -n "$existing" ] || [ "$(printf '%s' "$issues" | jq length)" -lt 100 ]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+
+          if [ -n "$failed" ]; then
+            if [ -n "$existing" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/issues/$existing/comments" \
+                -f body="@$owner it failed again (the $failed job): $run_url"
+              echo "Commented on #$existing." >> "$GITHUB_STEP_SUMMARY"
+            else
+              existing=$(gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" \
+                -f body="@$owner the dependency update failed (the $failed job): $run_url
+
+          This closes itself after the next run that succeeds." --jq '.number')
+              echo "Opened #$existing." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # Assign separately, so an owner GitHub will not accept as an
+            # assignee (an organization) still gets the issue and the mention.
+            if ! gh api "repos/$GITHUB_REPOSITORY/issues/$existing/assignees" -f "assignees[]=$owner" > /dev/null; then
+              echo "::warning::Could not assign #$existing to @$owner."
+            fi
+          elif [ -n "$existing" ]; then
+            # Closing is housekeeping: a failure here must not turn a run that
+            # worked red, so warn instead.
+            if gh api "repos/$GITHUB_REPOSITORY/issues/$existing/comments" -f body="Fixed: $run_url succeeded." > /dev/null \
+              && gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$existing" -f state=closed -f state_reason=completed > /dev/null; then
+              echo "Closed #$existing." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::Could not close #$existing after a successful run."
+            fi
+          fi
