@@ -27,10 +27,10 @@ test("the strict-policy probe pipes --slurp's output into a separate jq, never c
   assert.doesNotMatch(workflow, combined, "--slurp and --jq must not appear on the same gh api invocation");
 });
 
-test("the strict-policy probe overrides GH_TOKEN to github.token, never the PAT/App-preferring one", () => {
-  // This probe once read the ambient, PAT/App-
+test("the strict-policy probe overrides GH_TOKEN to github.token, never the App-preferring one", () => {
+  // This probe once read the ambient, App-
   // preferring $GH_TOKEN, which failed under set -e for any consumer
-  // that wired up either credential (the permissions in
+  // that wired up the credential (the permissions in
   // docs/GITHUB_APP.md don't cover Administration:read).
   assert.match(
     workflow,
@@ -39,22 +39,17 @@ test("the strict-policy probe overrides GH_TOKEN to github.token, never the PAT/
   );
 });
 
-test("a half-supplied App credential is refused through env, never secrets, in its if:, but only when no PAT is set", () => {
+test("a half-supplied App credential is refused through env, never secrets, in its if:", () => {
   // The secrets context is unusable directly in a reusable workflow's own
   // if: conditions — referencing secrets.app-id here would silently break
   // the refusal, not just read wrong, so assert the env-based form is what
-  // actually ships. Gated on env.PAT == '' too: once a token takes
-  // priority, a leftover half-removed app-id from a PAT migration is
-  // irrelevant and must not fail the run.
-  const refuse = /if: env\.PAT == '' && \(env\.APP_ID == ''\) != \(env\.APP_PRIVATE_KEY == ''\)/;
-  assert.match(workflow, refuse, "the half-credential refusal step's if: was not found reading env.PAT/env.APP_ID/env.APP_PRIVATE_KEY");
+  // actually ships.
+  const refuse = /if: \(env\.APP_ID == ''\) != \(env\.APP_PRIVATE_KEY == ''\)/;
+  assert.match(workflow, refuse, "the half-credential refusal step's if: was not found reading env.APP_ID/env.APP_PRIVATE_KEY");
   assert.doesNotMatch(workflow, /if:\s*\(secrets\.app-id/, "the refusal step must not test secrets.app-id directly");
 });
 
-test("the App token is minted whenever the full App credential is set, a PAT or not", () => {
-  // The App outranks a PAT: a repository moved to the App can still hold
-  // its old, expired PAT, and skipping the mint for it sent every batch to
-  // GITHUB_TOKEN (five Gradle consumers, 2026-12-19).
+test("the App token is minted whenever the full App credential is set", () => {
   assert.match(workflow, /if: env\.APP_ID != '' && env\.APP_PRIVATE_KEY != ''\n\s*uses: actions\/create-github-app-token/, "the mint step must run on a full App credential alone");
 });
 
@@ -70,7 +65,7 @@ test("the App token is minted from env, scoped explicitly to contents and pull-r
   assert.match(workflow, /permission-pull-requests: write/, "the minted token must be scoped to permission-pull-requests explicitly");
 });
 
-test("every GH_TOKEN in the publish job prefers the minted App token, then a PAT, then github.token", () => {
+test("every GH_TOKEN in the publish job prefers the minted App token, then github.token", () => {
   // Every one but the credential check's own skips a credential that check
   // found dead, falling back to github.token (publish-step.test.js runs it).
   // The publish job only: the report job after it runs on github.token alone.
@@ -78,11 +73,11 @@ test("every GH_TOKEN in the publish job prefers the minted App token, then a PAT
   const ghTokenLines = [...publish.matchAll(/GH_TOKEN: (\$\{\{[^\n]*\}\})/g)].map((m) => m[1]);
   assert.ok(ghTokenLines.length >= 2, "expected at least two GH_TOKEN assignments in the publish job");
   for (const line of ghTokenLines) {
-    if (line === "${{ steps.app-token.outputs.token || env.PAT }}") continue;
+    if (line === "${{ steps.app-token.outputs.token }}") continue;
     assert.equal(
       line,
-      "${{ steps.credential.outputs.rejected != 'true' && (steps.app-token.outputs.token || env.PAT) || github.token }}",
-      `GH_TOKEN did not prefer the App token, then the PAT, then github.token: ${line}`,
+      "${{ steps.credential.outputs.rejected != 'true' && steps.app-token.outputs.token || github.token }}",
+      `GH_TOKEN did not prefer the App token, then github.token: ${line}`,
     );
   }
 });
@@ -102,9 +97,9 @@ test("both jobs fetch the engine at the running workflow's own revision, never a
 });
 
 test("the credential is read only from the environment's own secrets", () => {
-  assert.match(workflow, /^      APP_ID: \$\{\{ secrets\.GO_UPDATE_APP_ID \}\}$/m);
-  assert.match(workflow, /^      APP_PRIVATE_KEY: \$\{\{ secrets\.GO_UPDATE_APP_PRIVATE_KEY \}\}$/m);
-  assert.match(workflow, /^      PAT: \$\{\{ secrets\.GO_UPDATE_PAT \}\}$/m);
+  assert.match(workflow, /^      APP_ID: \$\{\{ secrets\.UPDATE_APP_ID \}\}$/m);
+  assert.match(workflow, /^      APP_PRIVATE_KEY: \$\{\{ secrets\.UPDATE_APP_PRIVATE_KEY \}\}$/m);
+  assert.doesNotMatch(workflow, /secrets\.GO_UPDATE_/, "the batches share one credential");
   // A secret passed by name would reach the update job's runner too.
   assert.doesNotMatch(workflow.slice(0, workflow.indexOf("\njobs:")), /^    secrets:/m);
 });
@@ -115,7 +110,7 @@ test("only the publish job declares the environment the batch credential lives i
   // code runs with sudo. An environment secret reaches only the job that
   // declares the environment, so publish declares it, from the input, and
   // update never does.
-  assert.match(workflow, /^      environment:\n        description: >-[^]*?\n        type: string\n        default: go-update\n/m, "the environment input, defaulting to go-update, was not found");
+  assert.match(workflow, /^      environment:\n        description: >-[^]*?\n        type: string\n        default: update\n/m, "the environment input, defaulting to update, was not found");
   const environments = [...workflow.matchAll(/^    environment: (.*)$/gm)].map((m) => m[1]);
   assert.deepEqual(environments, ["${{ inputs.environment }}"], `exactly one job may declare an environment, from the input; found ${JSON.stringify(environments)}`);
   const updateStart = workflow.indexOf("\n  update:\n");
@@ -125,18 +120,18 @@ test("only the publish job declares the environment the batch credential lives i
   assert.match(workflow.slice(publishStart), /^    environment: \$\{\{ inputs\.environment \}\}$/m, "the publish job must declare the environment from the input");
 });
 
-test("the Actions-API run-timestamp read stays on github.token, never the PAT/App-preferring GH_TOKEN", () => {
+test("the Actions-API run-timestamp read stays on github.token, never the App-preferring GH_TOKEN", () => {
   // docs/GITHUB_APP.md deliberately grants only Contents and
   // pull requests, not Actions — this read would fail under set -e for any
-  // consumer that wired up either credential, silently before it even
+  // consumer that wired up the credential, silently before it even
   // opens the branch or the PR, if it ever went back to reading $GH_TOKEN.
-  assert.match(workflow, /DEFAULT_TOKEN: \$\{\{ github\.token \}\}/, "DEFAULT_TOKEN (always github.token, never PAT or the App token) was not found");
+  assert.match(workflow, /DEFAULT_TOKEN: \$\{\{ github\.token \}\}/, "DEFAULT_TOKEN (always github.token, never the App token) was not found");
   const read = /created=\$\(GH_TOKEN="\$DEFAULT_TOKEN" gh api "repos\/\$\{GITHUB_REPOSITORY\}\/actions\/runs\/\$\{GITHUB_RUN_ID\}" --jq \.created_at\)/;
   assert.match(workflow, read, "the actions/runs read must override GH_TOKEN to $DEFAULT_TOKEN for just this one command");
 });
 
-test("the CI dispatch also overrides GH_TOKEN to github.token, never the PAT/App-preferring one", () => {
-  // This branch runs precisely when a PAT or App token was available but
+test("the CI dispatch also overrides GH_TOKEN to github.token, never the App-preferring one", () => {
+  // This branch runs precisely when an App token was available but
   // didn't open the PR (nondefault_opened_pr false with
   // NONDEFAULT_TOKEN_USED true — an adopted rerun of a pre-existing
   // default-token PR), so the ambient $GH_TOKEN can still be that
@@ -167,12 +162,12 @@ test("the CI dispatch keys off nondefault_opened_pr, not the raw NONDEFAULT_TOKE
 });
 
 test("the PR-body only calls out CI when neither a native trigger nor the dispatch started it", () => {
-  // The PAT-vs-App-vs-dispatched narration was cut: a reviewer gets no
+  // The App-vs-dispatched narration was cut: a reviewer gets no
   // actionable value from being told which identity opened the PR or why
   // `on: pull_request` did or didn't fire. Only the case that leaves the
   // reviewer with something to do — CI genuinely didn't start — still
   // prints a note, and it prints unconditionally on that one guard rather
-  // than via a PAT/App/dispatched elif chain.
+  // than via an App/dispatched elif chain.
   assert.match(
     workflow,
     /if \[ "\$nondefault_opened_pr" != 'true' \] && \[ "\$ci_started" != true \]; then/,
@@ -185,14 +180,11 @@ test("the PR-body only calls out CI when neither a native trigger nor the dispat
   assert.match(workflow, /push any commit to the branch/, "the actionable push-a-commit fallback was not found");
 });
 
-test("a PAT- or App-opened PR gets an explicit @codex review nudge, retried like the body edit", () => {
+test("an App-opened PR gets an explicit @codex review nudge, retried like the body edit", () => {
   // mesh#533, the first PR this workflow opened under the App's identity,
   // got no automatic Codex review — the connector's webhook trigger
   // apparently doesn't fire the same way it does for a human or
-  // GITHUB_TOKEN-authored PR. A PAT's identity is a real user account
-  // rather than an App or a bot, so it likely gets the native trigger, but
-  // that's unconfirmed, so the nudge fires for either credential rather
-  // than betting the merge gate on an assumption. A required `codex`
+  // GITHUB_TOKEN-authored PR. A required `codex`
   // status that never gets set would otherwise leave the PR silently
   // stuck. Gated on nondefault_opened_pr, not unconditional: there's no
   // evidence of the gap on the GITHUB_TOKEN path, and nudging every PR

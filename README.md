@@ -79,7 +79,7 @@ jobs:
 | `checks` | `go vet ./...` and `go test ./...` | Commands to run there, one per line. |
 | `commit-prefix` | none | Put before the commit subject and pull request title. |
 | `ci-workflow` | none | A workflow to dispatch on the branch, with a `pr` input, for a consumer with no credential set up. |
-| `environment` | `go-update` | Where the publish job finds its credential. |
+| `environment` | `update` | Where the publish job finds its credential. |
 
 The credential is a GitHub App's: see [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md). Without
 one, or once GitHub rejects it, the pull request opens as `GITHUB_TOKEN`, and its checks

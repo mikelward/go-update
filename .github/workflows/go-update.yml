@@ -71,8 +71,8 @@ on:
         description: >-
           The deployment environment the publish job runs in, and so the
           environment whose secrets it can read. The batch credential —
-          GO_UPDATE_PAT, or GO_UPDATE_APP_ID plus
-          GO_UPDATE_APP_PRIVATE_KEY — belongs there, not among the
+          UPDATE_APP_ID plus UPDATE_APP_PRIVATE_KEY, the pair every language's
+          batch shares — belongs there, not among the
           repository's secrets: a repository secret passed to this workflow
           reaches the runner of EVERY job in it, the update job included,
           where dependency code runs with sudo, while an
@@ -80,7 +80,7 @@ on:
           environment, and the update job never does. Pair it with
           `secrets: inherit` on the caller; see docs/GITHUB_APP.md.
         type: string
-        default: go-update
+        default: update
 
 # Explicitly empty, not omitted: the CALLER grants the real permissions
 # (contents: write, pull-requests: write, actions: write) and every job below
@@ -488,20 +488,17 @@ jobs:
     # conditions below.
     env:
       # What `secrets: inherit` delivers from the environment above.
-      APP_ID: ${{ secrets.GO_UPDATE_APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.GO_UPDATE_APP_PRIVATE_KEY }}
-      PAT: ${{ secrets.GO_UPDATE_PAT }}
+      APP_ID: ${{ secrets.UPDATE_APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.UPDATE_APP_PRIVATE_KEY }}
     steps:
       # A partial credential mints no token either way; refuse it explicitly
       # rather than silently falling back to GITHUB_TOKEN, which would read
       # as "the App is wired up" while actually still hitting the approval
-      # gate docs/GITHUB_APP.md describes. Skipped once a PAT is set: the
-      # PAT is then what GH_TOKEN falls back to, so a leftover half-removed
-      # app-id from a migration must not fail a run the PAT can still serve.
+      # gate docs/GITHUB_APP.md describes.
       - name: Refuse a half-supplied App credential
-        if: env.PAT == '' && (env.APP_ID == '') != (env.APP_PRIVATE_KEY == '')
+        if: (env.APP_ID == '') != (env.APP_PRIVATE_KEY == '')
         run: |
-          echo "::error::GO_UPDATE_APP_ID and GO_UPDATE_APP_PRIVATE_KEY must both be set, or both left empty — one without the other mints no token."
+          echo "::error::UPDATE_APP_ID and UPDATE_APP_PRIVATE_KEY must both be set, or both left empty — one without the other mints no token."
           exit 1
 
       # Optional: a consumer that wired up docs/GITHUB_APP.md gets a
@@ -512,10 +509,6 @@ jobs:
       # own dispatch fallback below, which the App token's identity being a
       # real collaborator makes unnecessary. Pinned to a tag,
       # as .github/zizmor.yml allows for GitHub's own actions.
-      # The App takes priority over a PAT: a PAT expires, and a repository
-      # moved to the App can still hold the old one -- tried first, that dead
-      # PAT sent every batch to GITHUB_TOKEN, which may not open pull requests
-      # at all (five Gradle consumers, 2026-12-19).
       - name: Mint a GitHub App installation token
         id: app-token
         if: env.APP_ID != '' && env.APP_PRIVATE_KEY != ''
@@ -701,7 +694,7 @@ jobs:
             --module-dir "$MODULE_DIR" --cooldown-days "$COOLDOWN_DAYS"
           rm -rf .go-update
 
-      # A stored PAT expires or is revoked and nothing else here notices: from
+      # A stored credential can be revoked and nothing else here notices: from
       # 2026-11-21 every consumer's batch died at its first push with "Invalid
       # username or token", one red scheduled run a week that nobody read, and
       # weeks of updates (security fixes included) never opened a PR (the
@@ -712,9 +705,9 @@ jobs:
       # run rather than guessing which credential to use.
       - name: Check the batch credential still works
         id: credential
-        if: env.PAT != '' || steps.app-token.outputs.token != ''
+        if: steps.app-token.outputs.token != ''
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || env.PAT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -uo pipefail
           err=$(mktemp)
@@ -731,7 +724,7 @@ jobs:
 
       - name: Stop if the default branch moved while the checks ran
         env:
-          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && (steps.app-token.outputs.token || env.PAT) || github.token }}
+          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && steps.app-token.outputs.token || github.token }}
           # Data, not script text — an apostrophe is legal in a git ref
           # name.
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -750,7 +743,7 @@ jobs:
 
       - name: Open the pull request
         env:
-          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && (steps.app-token.outputs.token || env.PAT) || github.token }}
+          GH_TOKEN: ${{ steps.credential.outputs.rejected != 'true' && steps.app-token.outputs.token || github.token }}
           MOD_FILE: ${{ inputs.module-dir == '.' && 'go.mod' || format('{0}/go.mod', inputs.module-dir) }}
           SUM_FILE: ${{ inputs.module-dir == '.' && 'go.sum' || format('{0}/go.sum', inputs.module-dir) }}
           # As git pathspecs the paths are data too: `git add` with
@@ -762,13 +755,13 @@ jobs:
           COMMIT_PREFIX: ${{ inputs.commit-prefix }}
           CI_WORKFLOW: ${{ inputs.ci-workflow }}
           # Whether THIS run authored with a real collaborator's identity —
-          # a PAT or a minted App token — rather than GITHUB_TOKEN. Not
+          # a minted App token — rather than GITHUB_TOKEN. Not
           # whether the pull request it ends up using was actually opened
           # with one. An adopted rerun can reuse a PR an earlier, default-
           # token attempt opened; the script below derives the real
           # nondefault_opened_pr from this plus whether it pushed or
           # created the PR itself.
-          NONDEFAULT_TOKEN_USED: ${{ steps.credential.outputs.rejected != 'true' && (env.PAT != '' || steps.app-token.outputs.token != '') }}
+          NONDEFAULT_TOKEN_USED: ${{ steps.credential.outputs.rejected != 'true' && steps.app-token.outputs.token != '' }}
           # A credential the check step found dead: the body says so, and
           # where to renew it.
           CREDENTIAL_REJECTED: ${{ steps.credential.outputs.rejected == 'true' }}
@@ -1019,8 +1012,8 @@ jobs:
           export BRANCH="$branch"
           close_superseded
 
-          # NONDEFAULT_TOKEN_USED says only that THIS invocation had a PAT
-          # or minted App token available — not that the pull request open
+          # NONDEFAULT_TOKEN_USED says only that THIS invocation had a
+          # minted App token available — not that the pull request open
           # above actually used it. An adopted rerun (adopt=true) reuses
           # whatever PR an EARLIER attempt already opened, possibly under
           # GITHUB_TOKEN if the credential was added between attempts, with
@@ -1071,7 +1064,7 @@ jobs:
           ci_started=false
           if [ "$nondefault_opened_pr" != 'true' ] && [ -n "$CI_WORKFLOW" ]; then
             # GH_TOKEN overridden to $DEFAULT_TOKEN here too, same as the
-            # actions/runs read above: this branch runs whenever a PAT or
+            # actions/runs read above: this branch runs whenever an
             # App token was available but didn't open the PR (an adopted
             # rerun of a default-token PR), so the ambient $GH_TOKEN can
             # still be that credential — and docs/GITHUB_APP.md
@@ -1156,11 +1149,7 @@ jobs:
           # `codex` status that never gets set leaves the PR silently stuck
           # until someone notices, which defeats the point of the merge
           # gate, so nudge it explicitly whenever this run opened the PR
-          # under a non-default identity — a PAT's is a real user account
-          # rather than an App or a bot, so it likely gets the native
-          # trigger a human-opened PR does, but that's unconfirmed and the
-          # nudge is harmless when redundant, so it fires either way rather
-          # than betting the merge gate on an assumption. Retried like the
+          # as the App. Retried like the
           # body edit above: a rerun of THIS attempt doesn't get another
           # chance, since a later rerun adopts the existing PR (adopt=true,
           # pr_opened_here=false) and nondefault_opened_pr goes false with

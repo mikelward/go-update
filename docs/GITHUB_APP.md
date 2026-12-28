@@ -13,9 +13,10 @@ requests (read and write) and nothing else.
 covers registering it.
 
 1. Install the App on the consumer, selecting repositories by name.
-2. Put two secrets in the consumer's `go-update` environment: `GO_UPDATE_APP_ID`, and
-   `GO_UPDATE_APP_PRIVATE_KEY`, the whole `.pem` file. `repo setup` from
+2. Put two secrets in the consumer's `update` environment: `UPDATE_APP_ID`, and
+   `UPDATE_APP_PRIVATE_KEY`, the whole `.pem` file. `repo setup` from
    [mikelward/repo](https://github.com/mikelward/repo) does this with `--credential`.
+   Every language's batch is to read these two, so a repository with several needs one pair.
 3. Pass `secrets: inherit` in the caller.
 
 They are environment secrets, not repository ones, on purpose. A repository secret reaches
@@ -23,5 +24,4 @@ the runner of every job in a called workflow, the update job included, where dep
 code runs with sudo. An environment secret reaches only a job that declares the
 environment, and only the publish job does.
 
-`GO_UPDATE_PAT`, a personal access token with the same two permissions, works in the
-App's place. The App wins when both are set. Half an App credential is refused.
+Half an App credential is refused.
